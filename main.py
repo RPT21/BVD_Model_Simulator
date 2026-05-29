@@ -154,7 +154,8 @@ class CMUT_BVD_Simulator(QMainWindow):
             "Parte Real de Z (Resistencia)",
             "Parte Imag de Z (Reactancia)",
             "Parte Real de Y (Conductancia)",
-            "Parte Imag de Y (Susceptancia)"
+            "Parte Imag de Y (Susceptancia)",
+            "S11 (dB)"
         ])
 
         # Leyenda de líneas en la gráfica
@@ -181,6 +182,13 @@ class CMUT_BVD_Simulator(QMainWindow):
         # Checkbox para mostrar/ocultar los datos experimentales cargados
         self.chk_show_exp = QCheckBox("Mostrar datos experimentales")
         self.chk_show_exp.setChecked(True)
+        # Impedancia de referencia para S11
+        self.lbl_z0 = QLabel("Z0 para S11 (Ω):")
+        self.sp_Z0 = pg.SpinBox(value=50.0, bounds=[1.0, 1e6], suffix='Ω', siPrefix=True, dec=True, step=1.0)
+        try:
+            self.sp_Z0.setMinimumWidth(220)
+        except Exception:
+            pass
 
         view_layout.addWidget(self.combo_plot)
         view_layout.addWidget(lbl_legend)
@@ -188,6 +196,8 @@ class CMUT_BVD_Simulator(QMainWindow):
         view_layout.addWidget(self.btn_reajustar)
         view_layout.addWidget(self.btn_load_data)
         view_layout.addWidget(self.chk_show_exp)
+        view_layout.addWidget(self.lbl_z0)
+        view_layout.addWidget(self.sp_Z0)
 
         self.check_use_custom_range = QCheckBox("Usar rango personalizado (MHz)")
         # Por defecto activamos el rango personalizado
@@ -231,6 +241,7 @@ class CMUT_BVD_Simulator(QMainWindow):
 
         # Curva de datos experimentales (inicialmente vacía)
         self.exp_curve = None
+        self.loaded_data_info = []
 
         layout.addWidget(control_panel)
         layout.addWidget(self.plot_widget, stretch=1)
@@ -245,6 +256,7 @@ class CMUT_BVD_Simulator(QMainWindow):
         self.sp_Lm.sigValueChanged.connect(self.on_Lm_changed)
         self.sp_Cm.sigValueChanged.connect(self.on_Cm_changed)
         self.spin_f0.sigValueChanged.connect(self.on_f0_changed)
+        self.check_fix_f0.stateChanged.connect(self.on_fix_f0_toggled)
 
         # Sliders sincronizados con spinboxes
         self.sld_Lm.valueChanged.connect(self.on_slider_Lm_changed)
@@ -270,6 +282,7 @@ class CMUT_BVD_Simulator(QMainWindow):
         self.btn_reajustar.clicked.connect(self.reajustar_vista)
         self.btn_load_data.clicked.connect(self.load_experimental_data)
         self.chk_show_exp.stateChanged.connect(self.toggle_exp_visible)
+        self.sp_Z0.sigValueChanged.connect(self.update_plot)
 
         # Ejecutar primera actualización
         # Inicializar posiciones de sliders según valores actuales y bounds configurados
@@ -292,9 +305,14 @@ class CMUT_BVD_Simulator(QMainWindow):
         C0 = self.sp_C0.value()
         R0 = self.sp_R0.value()
         Rs = self.sp_Rs.value()
+        Z0 = float(self.sp_Z0.value())
+
+        # Si f0 no está fijada, mantener visible su valor calculado a partir de Lm y Cm
+        if not self.check_fix_f0.isChecked():
+            self._sync_f0_display(force=True)
 
         # 2. Calcular Frecuencias Clave para centrar la vista dinámicamente
-        f_r_ideal = 1.0 / (2 * np.pi * np.sqrt(Lm * Cm))
+        f_r_ideal = self.fs()
         f_a_ideal = f_r_ideal * np.sqrt(1 + Cm / C0)
 
         # Posicionar las líneas verticales analíticas (en MHz)
@@ -358,6 +376,13 @@ class CMUT_BVD_Simulator(QMainWindow):
         elif view_idx == 5:
             y_data = np.imag(Y_total)
             ylabel = "Im(Y) - Susceptancia (S)"
+        elif view_idx == 6:
+            S11 = self.S11(w, Z0=Z0)
+            y_data = 20.0 * np.log10(np.maximum(np.abs(S11), 1e-300))
+            ylabel = f"|S11| (dB, Z0={Z0:.1f} Ω)"
+        else:
+            y_data = np.abs(Z_total)
+            ylabel = "Módulo |Z| (Ω)"
 
         # 5. Dibujar en PyQtGraph
         self.plot_widget.setLogMode(x=False, y=False)
@@ -458,6 +483,11 @@ class CMUT_BVD_Simulator(QMainWindow):
                 return f"{hz:.3f} Hz"
 
             info_lines = []
+            info_lines.append(f"<b>f_s:</b> {fmt_freq(f_r_ideal)}")
+            info_lines.append(f"<b>Qm:</b> {self.Qm():.4f}")
+            if getattr(self, 'loaded_data_info', None):
+                info_lines.extend(self.loaded_data_info)
+
             if f_min_pos is not None:
                 info_lines.append(f"<b>Mínimo |Z| (≤ f_r):</b> {fmt_freq(f_min_pos)} | Valor: {min_val:.3e} Ω")
                 info_lines.append(f"Distancia f_r - f_min: {fmt_freq(dist_min_hz)}")
@@ -498,6 +528,33 @@ class CMUT_BVD_Simulator(QMainWindow):
             self._combo_triggered = True
         self.update_plot()
 
+    def _calc_f0_mhz(self) -> float:
+        """Calcula la frecuencia resonante a partir de Lm y Cm."""
+        Lm = float(self.sp_Lm.value())
+        Cm = float(self.sp_Cm.value())
+        return 1.0 / (2.0 * np.pi * np.sqrt(Lm * Cm)) / 1e6
+
+    def _sync_f0_display(self, force: bool = False):
+        """Actualiza la caja de f0 con el valor calculado.
+        Si `force` es False, respeta el modo de fijación.
+        """
+        if self.check_fix_f0.isChecked() and not force:
+            return
+        if self._syncing and not force:
+            return
+        try:
+            self._syncing = True
+            self.spin_f0.blockSignals(True)
+            self.spin_f0.setValue(self._calc_f0_mhz())
+        finally:
+            self.spin_f0.blockSignals(False)
+            self._syncing = False
+
+    def on_fix_f0_toggled(self, state):
+        """Cuando el usuario fija/desfija f0, re-sincroniza el valor mostrado."""
+        self._sync_f0_display(force=True)
+        self.update_plot()
+
     def load_experimental_data(self):
         """Abrir un archivo .txt con dos columnas (frecuencia, magnitud) y plotearlo.
         Detecta cabeceras iniciadas con '%' (COMSOL export) y si la columna de frecuencia está en MHz.
@@ -534,7 +591,7 @@ class CMUT_BVD_Simulator(QMainWindow):
             try:
                 data = np.loadtxt(path, comments='#')
             except Exception as e2:
-                QMessageBox.warning(self, "Error al leer archivo", f"No se pudo leer el archivo:\n{e}\n{oops := e2}")
+                QMessageBox.warning(self, "Error al leer archivo", f"No se pudo leer el archivo:\n{e}\n{e2}")
                 return
 
         # Acomodar formatos 1D (pares) o 2D (columnas)
@@ -573,6 +630,7 @@ class CMUT_BVD_Simulator(QMainWindow):
         self.exp_y = y
         self.exp_filename = path.split('\\')[-1]
         self.exp_unit_mhz = bool(unit_mhz)
+        self.loaded_data_info = [f"<b>Datos cargados:</b> {self.exp_filename} (freq en {'MHz' if self.exp_unit_mhz else 'Hz'})"]
 
         # Si ya hay una curva experimental, removerla
         if getattr(self, 'exp_curve', None) is not None:
@@ -597,12 +655,8 @@ class CMUT_BVD_Simulator(QMainWindow):
             self.exp_curve = None
             return
 
-        # Indicar en la caja de info que se cargaron datos y la unidad detectada
-        try:
-            unit_label = 'MHz' if self.exp_unit_mhz else 'Hz'
-            self.txt_minmax_info.append(f"<b>Datos cargados:</b> {self.exp_filename} (freq en {unit_label})")
-        except Exception:
-            pass
+        # Refrescar la caja de resultados para integrar el aviso de carga
+        self.update_plot()
 
     def toggle_exp_visible(self, state):
         """Mostrar/ocultar la curva experimental si existe."""
@@ -632,6 +686,33 @@ class CMUT_BVD_Simulator(QMainWindow):
     # =====================
     # Handlers y utilidades
     # =====================
+    def fs(self) -> float:
+        """Frecuencia de resonancia serie del ramo motional."""
+        return 1.0 / (2.0 * np.pi * np.sqrt(self.sp_Lm.value() * self.sp_Cm.value()))
+
+    def Z_total(self, w: np.ndarray) -> np.ndarray:
+        """Impedancia total del modelo BVD."""
+        Lm = self.sp_Lm.value()
+        Cm = self.sp_Cm.value()
+        Rm = self.sp_Rm.value()
+        C0 = self.sp_C0.value()
+        R0 = self.sp_R0.value()
+        Rs = self.sp_Rs.value()
+
+        Xm = w * Lm - (1.0 / (w * Cm))
+        Y_m = 1.0 / (Rm + 1j * Xm)
+        Y_0 = (1.0 / R0) + 1j * (w * C0)
+        return Rs + (1.0 / (Y_m + Y_0))
+
+    def S11(self, w: np.ndarray, Z0: float = 50.0) -> np.ndarray:
+        Z = self.Z_total(w)
+        return (Z - Z0) / (Z + Z0)
+
+    def Qm(self) -> float:
+        """Motional Q (series)."""
+        ws = 2.0 * np.pi * self.fs()
+        return (ws * self.sp_Lm.value()) / self.sp_Rm.value()
+
     def _slider_to_log(self, pos, vmin, vmax):
         # pos in [0, slider_resolution]
         res = max(1, int(getattr(self, 'slider_resolution', 1000)))
@@ -800,6 +881,8 @@ class CMUT_BVD_Simulator(QMainWindow):
             Cm_new = max(min(Cm_new, cm_max), cm_min)
             self.sp_Cm.setValue(Cm_new)
             self.sld_Cm.setValue(self._value_to_slider(Cm_new, cm_min, cm_max))
+        else:
+            self._sync_f0_display(force=True)
         self._syncing = False
         self.update_plot()
 
@@ -818,11 +901,13 @@ class CMUT_BVD_Simulator(QMainWindow):
             Lm_new = max(min(Lm_new, lm_max), lm_min)
             self.sp_Lm.setValue(Lm_new)
             self.sld_Lm.setValue(self._value_to_slider(Lm_new, lm_min, lm_max))
+        else:
+            self._sync_f0_display(force=True)
         self._syncing = False
         self.update_plot()
 
     def on_f0_changed(self, val=None):
-        # cuando cambia f0 y está fijado, actualizar la otra magnitud
+        # Cuando no está fijado, f0 es solo un valor calculado por Lm/Cm.
         if not self.check_fix_f0.isChecked():
             self.update_plot()
             return
